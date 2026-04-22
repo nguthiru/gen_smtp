@@ -137,7 +137,7 @@
     {ok, list(), state()} | error_message().
 -callback handle_STARTTLS(state()) -> state().
 -callback handle_AUTH(
-    AuthType :: login | plain | 'cram-md5',
+    AuthType :: login | plain | 'cram-md5' | xoauth2 | oauthbearer,
     Username :: binary(),
     Credential :: binary() | {binary(), binary()},
     State :: state()
@@ -578,7 +578,31 @@ handle_request(
                                 waitingauth = 'cram-md5',
                                 authdata = base64:decode(String),
                                 envelope = Envelope#envelope{auth = {<<>>, <<>>}}
-                            }}
+                            }};
+                        %% XOAUTH2 (Google): base64("user=<email>\x01auth=Bearer <token>\x01\x01")
+                        <<"XOAUTH2">> when Parameters =/= false ->
+                            case parse_xoauth2(base64:decode(Parameters)) of
+                                {ok, Username, Token} ->
+                                    try_auth('xoauth2', Username, Token, State);
+                                error ->
+                                    send(State, "535 5.7.8 Malformed XOAUTH2 authentication blob\r\n"),
+                                    {ok, State}
+                            end;
+                        <<"XOAUTH2">> ->
+                            send(State, "535 5.7.8 XOAUTH2 requires initial response\r\n"),
+                            {ok, State};
+                        %% OAUTHBEARER (RFC 7628): base64("n,a=<email>,\x01[kv\x01]*auth=Bearer <token>\x01\x01")
+                        <<"OAUTHBEARER">> when Parameters =/= false ->
+                            case parse_oauthbearer(base64:decode(Parameters)) of
+                                {ok, Username, Token} ->
+                                    try_auth('oauthbearer', Username, Token, State);
+                                error ->
+                                    send(State, "535 5.7.8 Malformed OAUTHBEARER authentication blob\r\n"),
+                                    {ok, State}
+                            end;
+                        <<"OAUTHBEARER">> ->
+                            send(State, "535 5.7.8 OAUTHBEARER requires initial response\r\n"),
+                            {ok, State}
                         %"DIGEST-MD5" -> % TODO finish this? (see rfc 2831)
                         %crypto:start(), % ensure crypto is started, we're gonna need it
                         %Nonce = get_digest_nonce(),
@@ -1134,6 +1158,56 @@ try_auth(
             send(State, "535 authentication failed (#5.7.1)\r\n"),
             {ok, NewState}
     end.
+
+%% @doc Parse an XOAUTH2 SASL initial response payload.
+%% Format: "user=<email>\x01auth=Bearer <token>\x01\x01"
+-spec parse_xoauth2(binary()) -> {ok, binary(), binary()} | error.
+parse_xoauth2(Blob) ->
+    Parts = binary:split(Blob, <<1>>, [global]),
+    parse_xoauth2_parts(Parts, undefined, undefined).
+
+parse_xoauth2_parts([<<"user=", Email/binary>> | T], _, Token) ->
+    parse_xoauth2_parts(T, Email, Token);
+parse_xoauth2_parts([<<"auth=Bearer ", Token/binary>> | T], Email, _) ->
+    parse_xoauth2_parts(T, Email, Token);
+parse_xoauth2_parts([<<>> | T], Email, Token) ->
+    parse_xoauth2_parts(T, Email, Token);
+parse_xoauth2_parts([_ | T], Email, Token) ->
+    %% ignore unknown k=v pairs for forward compatibility
+    parse_xoauth2_parts(T, Email, Token);
+parse_xoauth2_parts([], Email, Token) when Email =/= undefined, Token =/= undefined ->
+    {ok, Email, Token};
+parse_xoauth2_parts([], _, _) ->
+    error.
+
+%% @doc Parse an OAUTHBEARER SASL initial response payload (RFC 7628).
+%% Format: "<gs2-header>\x01[kv\x01]*auth=Bearer <token>\x01\x01"
+%% where gs2-header is typically "n,a=<email>,".
+-spec parse_oauthbearer(binary()) -> {ok, binary(), binary()} | error.
+parse_oauthbearer(Blob) ->
+    case binary:split(Blob, <<1>>) of
+        [Gs2Header, Rest] ->
+            Email = parse_gs2_authzid(Gs2Header),
+            Token = find_bearer_token(binary:split(Rest, <<1>>, [global])),
+            case {Email, Token} of
+                {E, T} when E =/= undefined, T =/= undefined -> {ok, E, T};
+                _ -> error
+            end;
+        _ ->
+            error
+    end.
+
+parse_gs2_authzid(<<"n,", Rest/binary>>) ->
+    case binary:split(Rest, <<",">>) of
+        [<<"a=", Email/binary>>, _] -> Email;
+        _ -> undefined
+    end;
+parse_gs2_authzid(_) ->
+    undefined.
+
+find_bearer_token([<<"auth=Bearer ", Token/binary>> | _]) -> Token;
+find_bearer_token([_ | T]) -> find_bearer_token(T);
+find_bearer_token([]) -> undefined.
 
 %get_digest_nonce() ->
 %A = [io_lib:format("~2.16.0b", [X]) || <<X>> <= erlang:md5(integer_to_list(rand:uniform(4294967295)))],
